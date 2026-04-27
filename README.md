@@ -1,10 +1,17 @@
 # DiffDDL
 
+[![Tests](https://github.com/OsamaMoftah/DiffDDL/actions/workflows/tests.yml/badge.svg)](https://github.com/OsamaMoftah/DiffDDL/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/downloads/)
+[![PyTorch](https://img.shields.io/badge/PyTorch-%3E%3D2.0.0-EE4C2C.svg)](https://pytorch.org/)
+
 **Differentiable Defeasible Deontic Logic**
 
 DiffDDL bridges formal legal reasoning and modern machine learning. It lets you encode rules about what *must* be done, what *may* be done, and what *must not* be done — and then train those rules from data, so your compliance or policy engine improves with experience while staying interpretable.
 
 > If you work in legal tech, compliance engineering, or policy automation: this gives you a way to turn written regulations (like GDPR or the EU AI Act) into living, learnable decision systems that can explain themselves.
+
+**Keywords**: legal tech, regulatory compliance, explainable AI, neural-symbolic AI, deontic logic, differentiable logic, GDPR, AI Act, policy automation, computational law
 
 ---
 
