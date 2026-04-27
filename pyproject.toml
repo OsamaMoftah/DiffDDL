@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diffddl"
+version = "0.1.0"
+description = "Differentiable deontic logic for legal-tech and compliance — trainable rules, obligations, permissions, and prohibitions"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Moftah", email = "25004769+OsamaMoftah@users.noreply.github.com"},
+]
+requires-python = ">=3.8"
+dependencies = [
+    "torch>=2.0.0",
+    "numpy>=1.21.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "black>=22.0.0",
+    "jupyter>=1.0.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
