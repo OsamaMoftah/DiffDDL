@@ -19,6 +19,7 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Strengths are now shares that add up to 1, and `conflict_score` is the runner-up's share divided by the winner's.
 - `explain()` reports each rule's exact contribution. `min_contribution` replaces `rule_activation_threshold`.
 - `loss()` takes `sparsity` instead of the conflict penalty.
+- Python 3.10 is now the oldest supported version, because GitHub no longer offers 3.9 for the automatic tests.
 - Rule files saved by 0.1.0 can't be loaded. Loading no longer unpickles arbitrary objects.
 
 ### Added
