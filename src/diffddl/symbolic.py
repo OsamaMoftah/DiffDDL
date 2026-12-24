@@ -87,7 +87,10 @@ class SymbolicConverter:
         elif operator == DeonticOp.PERMISSION:
             return self.ddl.permission(antecedent)
         elif operator == DeonticOp.PROHIBITION:
-            return self.ddl.prohibition(antecedent)
+            # prohibition(x) is high when x is absent ("x is forbidden, and x is
+            # low"). Here x is the rule's condition, so a met condition must
+            # make the prohibition stronger.
+            return self.ddl.prohibition(self.ddl.soft_not(antecedent))
 
     def batch_rules_to_tensor(
         self,

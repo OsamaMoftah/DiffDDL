@@ -1,0 +1,96 @@
+{
+ "data": {
+  "train_clauses": 4012,
+  "test_clauses": 978,
+  "test_contracts": 85,
+  "test_by_type": [
+   272,
+   419,
+   287
+  ],
+  "dropped_mixed_type": [
+   207,
+   31
+  ],
+  "dropped_test_seen_in_train": 6,
+  "test_clauses_with_no_facts": 26,
+  "diffddl_confusion_seed0": [
+   [
+    229,
+    34,
+    9
+   ],
+   [
+    25,
+    386,
+    8
+   ],
+   [
+    23,
+    48,
+    216
+   ]
+  ]
+ },
+ "results": {
+  "Always the commonest type": {
+   "accuracy": 0.4284,
+   "ci95": [
+    0.3742,
+    0.4786
+   ],
+   "macro_f1": 0.2,
+   "accuracy_by_seed": [
+    0.4284
+   ]
+  },
+  "Fixed keyword rules": {
+   "accuracy": 0.681,
+   "ci95": [
+    0.647,
+    0.7199
+   ],
+   "macro_f1": 0.6758,
+   "accuracy_by_seed": [
+    0.681
+   ]
+  },
+  "DiffDDL": {
+   "accuracy": 0.8436,
+   "ci95": [
+    0.8142,
+    0.8704
+   ],
+   "macro_f1": 0.8392,
+   "accuracy_by_seed": [
+    0.8497,
+    0.8354,
+    0.8446,
+    0.8456,
+    0.8425
+   ]
+  },
+  "Logistic regression, same facts": {
+   "accuracy": 0.8548,
+   "ci95": [
+    0.8254,
+    0.8811
+   ],
+   "macro_f1": 0.852,
+   "accuracy_by_seed": [
+    0.8548
+   ]
+  },
+  "Logistic regression, full text": {
+   "accuracy": 0.9029,
+   "ci95": [
+    0.8803,
+    0.9243
+   ],
+   "macro_f1": 0.8982,
+   "accuracy_by_seed": [
+    0.9029
+   ]
+  }
+ }
+}
