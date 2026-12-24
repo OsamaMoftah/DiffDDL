@@ -1,7 +1,8 @@
-"""Smoke tests for DiffDDL core functionality."""
+"""Tests for DiffDDL."""
 
-import os
-import tempfile
+import math
+import runpy
+from pathlib import Path
 
 import pytest
 import torch
@@ -83,135 +84,133 @@ class TestDiffDDL:
         assert decision.dtype == torch.long
 
 
+P, O, F_ = DeonticOp.PERMISSION, DeonticOp.OBLIGATION, DeonticOp.PROHIBITION
+
+
 class TestDifferentiableReasoner:
-    """Test the differentiable reasoner module."""
+    """The decision has to be right, not just present."""
 
-    def test_forward(self):
-        reasoner = DifferentiableReasoner(n_predicates=5, n_rules=3)
-        preds = torch.rand(2, 5)
-        oblig, perm, prob, logits, raw_acts = reasoner.forward(preds)
-        assert oblig.shape == (2,)
-        assert perm.shape == (2,)
-        assert prob.shape == (2,)
-        assert logits.shape == (2, 3)
-        assert raw_acts.shape == (2, 3)
+    def test_every_decision_is_reachable(self):
+        """0.1.0 answered BLOCK whatever the input."""
+        r = DifferentiableReasoner.from_rules([(["a"], P), (["b"], O), (["c"], F_)], ["a", "b", "c"])
+        assert r.reason(torch.eye(3)).decided_action == ["ALLOW", "ALLOW_WITH_OBLIGATIONS", "BLOCK"]
 
-    def test_reason_single(self):
-        reasoner = DifferentiableReasoner(n_predicates=5)
-        preds = torch.rand(5)
-        result = reasoner.reason(preds)
-        assert result.decided_action[0] in ["ALLOW", "ALLOW_WITH_OBLIGATIONS", "BLOCK"]
-        assert result.decision_logits.shape == (1, 3)
+    def test_prohibition_outweighs_permission_by_default(self):
+        r = DifferentiableReasoner.from_rules([(["a"], P), (["b"], F_)], ["a", "b"])
+        assert r.reason(torch.tensor([1.0, 1.0])).decided_action == ["BLOCK"]
 
-    def test_reason_batch(self):
-        reasoner = DifferentiableReasoner(n_predicates=5)
-        preds = torch.rand(4, 5)
-        result = reasoner.reason(preds)
-        assert len(result.decided_action) == 4
-        assert result.decision_logits.shape == (4, 3)
+    def test_strength_sets_priority(self):
+        r = DifferentiableReasoner.from_rules([(["a"], P, 5.0), (["b"], F_)], ["a", "b"])
+        assert r.reason(torch.tensor([1.0, 1.0])).decided_action == ["ALLOW"]
 
-    def test_explain(self):
-        reasoner = DifferentiableReasoner(n_predicates=5, n_rules=3)
-        preds = torch.rand(1, 5)
-        result = reasoner.reason(preds)
-        expl = reasoner.explain(
-            result,
-            predicates=preds,
-            predicate_names=[f"p{i}" for i in range(5)],
+    def test_exception_defeats_rule(self):
+        r = DifferentiableReasoner.from_rules(
+            [(["base"], P), (["child", "not parental_consent"], F_)],
+            ["base", "child", "parental_consent"],
         )
-        assert "summary" in expl
-        assert "decision_rationale" in expl
-        assert "active_rules" in expl
-        assert "conflict_assessment" in expl
+        got = r.reason(torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]]))
+        assert got.decided_action == ["BLOCK", "ALLOW"]
 
-    def test_explain_without_predicates(self):
-        reasoner = DifferentiableReasoner(n_predicates=5)
-        preds = torch.rand(1, 5)
-        result = reasoner.reason(preds)
-        expl = reasoner.explain(result)
-        assert "summary" in expl
-        assert expl["active_rules"] == []
+    def test_rule_needs_all_its_conditions(self):
+        r = DifferentiableReasoner.from_rules([(["a", "b"], F_)], ["a", "b"])
+        acts = r.rule_activations(torch.tensor([[1.0, 0.0], [1.0, 1.0]]))[:, 0]
+        assert acts[0] < 0.01 and acts[1] > 0.99
 
-    def test_save_and_load_rules(self):
-        reasoner = DifferentiableReasoner(n_predicates=5, n_rules=4)
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-            path = f.name
-        try:
-            reasoner.save_rules(path)
-            reasoner2 = DifferentiableReasoner(n_predicates=5, n_rules=4)
-            reasoner2.load_rules(path)
-            assert torch.allclose(reasoner.rule_antecedents, reasoner2.rule_antecedents)
-            assert torch.allclose(reasoner.rule_consequents, reasoner2.rule_consequents)
-            assert torch.allclose(reasoner.rule_weights, reasoner2.rule_weights)
-        finally:
-            os.unlink(path)
+    @pytest.mark.parametrize(
+        "rule", [(["typo"], P), ([], P), (["a"], P, 0.0)], ids=["unknown", "empty", "zero"]
+    )
+    def test_bad_rules_are_rejected(self, rule):
+        with pytest.raises(ValueError):
+            DifferentiableReasoner.from_rules([rule], ["a"])
 
-    def test_load_rules_shape_mismatch(self):
-        reasoner = DifferentiableReasoner(n_predicates=5, n_rules=4)
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-            path = f.name
-        try:
-            reasoner.save_rules(path)
-            reasoner2 = DifferentiableReasoner(n_predicates=5, n_rules=3)
-            with pytest.raises(ValueError):
-                reasoner2.load_rules(path)
-        finally:
-            os.unlink(path)
+    def test_explanation_adds_up_to_the_scores(self):
+        torch.manual_seed(0)
+        r = DifferentiableReasoner(n_predicates=5, n_rules=7)
+        x = torch.rand(5)
+        result = r.reason(x)
+        rules = r.explain(result, x, min_contribution=0.0)["active_rules"]
+        for i, norm in enumerate(["PERMISSION", "OBLIGATION", "PROHIBITION"]):
+            total = sum(a["contribution"] for a in rules if a["consequent"] == norm)
+            assert total == pytest.approx(result.decision_logits[0, i].item(), abs=0.005)
 
-    def test_real_rules_have_grad(self):
-        """Ensure the new rule parameters are learnable."""
-        reasoner = DifferentiableReasoner(n_predicates=5, n_rules=3)
-        preds = torch.rand(2, 5, requires_grad=True)
-        oblig, perm, prob, logits, raw_acts = reasoner.forward(preds)
-        loss = oblig.sum() + perm.sum() + prob.sum()
-        loss.backward()
-        assert reasoner.rule_antecedents.grad is not None
-        assert reasoner.rule_consequents.grad is not None
-        assert reasoner.rule_weights.grad is not None
+    def test_explain_names_only_facts_that_are_present(self):
+        r = DifferentiableReasoner.from_rules([(["a", "not b"], F_)], ["a", "b"])
+        x = torch.tensor([1.0, 0.0])
+        rule = r.explain(r.reason(x), x, ["a", "b"])["active_rules"][0]
+        assert rule["top_predicates"] == ["a(+)"]
+
+    def test_explain_rejects_batches(self):
+        r = DifferentiableReasoner(n_predicates=2)
+        with pytest.raises(ValueError):
+            r.explain(r.reason(torch.rand(2, 2)))
+
+    def test_simplify_is_permanent(self):
+        torch.manual_seed(0)
+        m = TrainableDDLReasoner(n_predicates=10, n_rules=3)
+        x, y = torch.rand(30, 10), torch.randint(0, 3, (30,))
+        m.fit(x, y, epochs=30, max_facts=2)
+        assert all(len(rule["facts"]) <= 2 for rule in m.reasoner.export_rules())
+
+    def test_exported_rules_are_the_whole_model(self):
+        torch.manual_seed(1)
+        r = DifferentiableReasoner(n_predicates=4, n_rules=5)
+        x = torch.rand(4)
+        totals = {"PERMISSION": 0.0, "OBLIGATION": 0.0, "PROHIBITION": 0.0}
+        for rule in r.export_rules(["0", "1", "2", "3"]):
+            z = rule["bias"] + sum(w * x[int(i)].item() for i, w in rule["facts"].items())
+            totals[rule["norm"]] += rule["strength"] / (1 + math.exp(-z))
+        assert list(totals.values()) == pytest.approx(r(x.unsqueeze(0))[0].tolist(), abs=1e-4)
+
+    def test_save_and_load_gives_same_decisions(self, tmp_path):
+        a = DifferentiableReasoner(n_predicates=5, n_rules=4)
+        a.simplify(2)
+        a.save_rules(str(tmp_path / "r.pt"))
+        b = DifferentiableReasoner(n_predicates=5, n_rules=4)
+        b.load_rules(str(tmp_path / "r.pt"))
+        x = torch.rand(20, 5)
+        assert torch.equal(a(x), b(x))
+        with pytest.raises(ValueError):
+            DifferentiableReasoner(n_predicates=5, n_rules=3).load_rules(str(tmp_path / "r.pt"))
+
+    def test_batch_to_dict(self):
+        r = DifferentiableReasoner(n_predicates=5)
+        assert len(r.reason(torch.rand(4, 5)).to_dict()["decision"]) == 4
 
 
-class TestTrainableDDLReasoner:
-    """Test the trainable reasoner wrapper."""
+class TestTraining:
+    def test_learned_rules_stay_silent_without_facts(self):
+        torch.manual_seed(0)
+        x, y = (torch.rand(60, 6) > 0.5).float(), torch.randint(0, 3, (60,))
+        m = TrainableDDLReasoner(n_predicates=6, n_rules=6).fit(x, y, epochs=60)
+        assert m.reasoner.rule_activations(torch.zeros(1, 6)).max() < 0.05
 
-    def test_trainable_loss(self):
-        reasoner = TrainableDDLReasoner(n_predicates=10)
-        preds = torch.rand(8, 10)
-        targets = torch.randint(0, 3, (8,))
-        loss = reasoner.loss(preds, targets)
-        assert loss.dim() == 0  # scalar
-        assert loss.item() >= 0.0
-        loss.backward()
-        # Ensure at least some gradients exist
-        assert any(p.grad is not None for p in reasoner.parameters())
+    def test_learns_and_reports_the_right_labels(self):
+        """0.1.0 trained permission and obligation in swapped positions."""
+        torch.manual_seed(0)
+        x = (torch.rand(600, 8) > 0.5).float()
+        y = torch.where(x[:, 0] == 1, 2, torch.where(x[:, 1] == 1, 1, 0))
+        m = TrainableDDLReasoner(n_predicates=8, n_rules=6).fit(x[:400], y[:400], epochs=300)
+        assert (m(x[400:]).decision == y[400:]).float().mean() > 0.97
 
-    def test_trainable_loss_single_sample(self):
-        reasoner = TrainableDDLReasoner(n_predicates=10)
-        preds = torch.rand(1, 10)
-        targets = torch.randint(0, 3, (1,))
-        loss = reasoner.loss(preds, targets)
-        assert loss.dim() == 0
+    def test_all_rule_parameters_get_gradients(self):
+        m = TrainableDDLReasoner(n_predicates=5, n_rules=3)
+        m.loss(torch.rand(6, 5), torch.tensor([0, 1, 2, 0, 1, 2]), sparsity=0.01).backward()
+        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in m.parameters())
 
-    def test_trainable_explain(self):
-        reasoner = TrainableDDLReasoner(n_predicates=5, n_rules=3)
-        preds = torch.rand(1, 5)
-        result = reasoner.forward(preds)
-        expl = reasoner.explain(result, predicates=preds)
-        assert "summary" in expl
+    def test_hand_written_rules_can_be_trained(self):
+        r = DifferentiableReasoner.from_rules([(["a"], P), (["b"], F_)], ["a", "b"])
+        before = r.rule_weights.clone()
+        x = torch.tensor([[1.0, 1.0]])
+        m = TrainableDDLReasoner(reasoner=r).fit(x, torch.tensor([0]), epochs=200)
+        assert m(x).decided_action == ["ALLOW"]
+        assert not torch.equal(before, r.rule_weights)
 
-    def test_trainable_save_load_rules(self):
-        reasoner = TrainableDDLReasoner(n_predicates=5, n_rules=4)
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
-            path = f.name
-        try:
-            reasoner.save_rules(path)
-            reasoner2 = TrainableDDLReasoner(n_predicates=5, n_rules=4)
-            reasoner2.load_rules(path)
-            assert torch.allclose(
-                reasoner.reasoner.rule_antecedents,
-                reasoner2.reasoner.rule_antecedents,
-            )
-        finally:
-            os.unlink(path)
+
+def test_gdpr_example_runs_and_is_right():
+    path = Path(__file__).parent.parent / "examples" / "gdpr_compliance.py"
+    module = runpy.run_path(str(path))
+    for name, facts, expected in module["SCENARIOS"]:
+        assert module["decide"](facts).decided_action == [expected], name
 
 
 class TestSymbolicConverter:
@@ -230,3 +229,9 @@ class TestSymbolicConverter:
             torch.tensor(0.1), torch.tensor(0.9), torch.tensor(0.1)
         )
         assert result.item() in [0, 1, 2]
+
+    def test_met_condition_strengthens_prohibition(self):
+        converter = SymbolicConverter(temperature=4.0)
+        def strength(v):
+            return converter.rule_to_soft_logic(["bad"], F_, torch.tensor([v]), {"bad": 0}).item()
+        assert strength(1.0) > 0.5 > strength(0.0)

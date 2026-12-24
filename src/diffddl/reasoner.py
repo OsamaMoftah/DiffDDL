@@ -1,38 +1,50 @@
-"""Trainable DDL reasoner combining neural and symbolic reasoning.
+"""Trainable reasoner in which readable rules make the whole decision.
 
-This module contains the high-level reasoning components of DiffDDL. The core
-idea is a hybrid architecture: a neural encoder learns rich representations of
-input predicates, while a symbolic rule layer learns which predicates matter and
-what kind of norm (obligation, permission, or prohibition) they should produce.
-
-For legal-tech practitioners, this means you can:
-
-- Encode facts about a case or transaction as predicates.
-- Let the system discover which combinations of facts trigger which norms.
-- Train the whole system end-to-end from labeled outcomes.
-- Ask the system to explain *why* it reached a given decision.
+Every rule looks at a set of named facts and argues for exactly one norm:
+permission, obligation or prohibition. The score of a norm is the sum of what
+its rules contribute, and the highest score wins. Nothing else feeds the
+decision, so the contributions reported by :meth:`DifferentiableReasoner.explain`
+are the arithmetic behind the answer, not a description added afterwards.
 """
+
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+import torch.nn.functional as F
 
 from diffddl.ddl import DeonticOp, DiffDDL
+
+ACTIONS = ["ALLOW", "ALLOW_WITH_OBLIGATIONS", "BLOCK"]
+# Position in this list is the decision number: 0, 1 or 2.
+NORMS = [DeonticOp.PERMISSION, DeonticOp.OBLIGATION, DeonticOp.PROHIBITION]
+DEFAULT_STRENGTHS = {
+    DeonticOp.PERMISSION: 1.0,
+    DeonticOp.OBLIGATION: 2.0,
+    DeonticOp.PROHIBITION: 3.0,
+}
+
+
+def _inverse_softplus(value: float) -> float:
+    return math.log(math.expm1(value))
 
 
 @dataclass
 class DDLResult:
-    """The outcome of a single reasoning step.
+    """The outcome of reasoning over a batch of cases.
 
     Attributes:
-        decision: Discrete choice (0=ALLOW, 1=ALLOW_WITH_OBLIGATIONS, 2=BLOCK)
-        obligation_strength: How strongly the obligation signal fired
-        permission_strength: How strongly the permission signal fired
-        prohibition_strength: How strongly the prohibition signal fired
-        conflict_score: Degree of overlap / contradiction among operators
+        decision: 0=ALLOW, 1=ALLOW_WITH_OBLIGATIONS, 2=BLOCK, one per case
+        obligation_strength: Share of the evidence for an obligation (0 to 1)
+        permission_strength: Share of the evidence for a permission (0 to 1)
+        prohibition_strength: Share of the evidence for a prohibition (0 to 1)
+        conflict_score: Runner-up share divided by the winner's. Near 0 means
+            one norm clearly won; near 1 means it was almost a tie.
         decided_action: Human-readable action labels
-        decision_logits: Raw model scores before discretization
+        decision_logits: Raw scores in decision order (permission, obligation,
+            prohibition). Each is the sum of its rules' contributions.
     """
     decision: torch.Tensor
     obligation_strength: torch.Tensor
@@ -43,345 +55,257 @@ class DDLResult:
     decision_logits: torch.Tensor
 
     def to_dict(self) -> Dict:
+        def plain(t: torch.Tensor):
+            return t.item() if t.numel() == 1 else t.tolist()
+
         return {
-            "decision": self.decision.item() if self.decision.numel() == 1 else self.decision.tolist(),
-            "obligation_strength": self.obligation_strength.item(),
-            "permission_strength": self.permission_strength.item(),
-            "prohibition_strength": self.prohibition_strength.item(),
-            "conflict_score": self.conflict_score.item(),
+            "decision": plain(self.decision),
+            "obligation_strength": plain(self.obligation_strength),
+            "permission_strength": plain(self.permission_strength),
+            "prohibition_strength": plain(self.prohibition_strength),
+            "conflict_score": plain(self.conflict_score),
         }
 
 
 class DifferentiableReasoner(nn.Module):
-    """A hybrid neural-symbolic reasoner for deontic logic.
+    """A set of weighted rules that can be written by hand, learned, or both.
 
-    This reasoner has two pathways that work together:
-
-    1. **Neural encoder** — a small feed-forward network that learns deep
-       representations of the input predicates.
-    2. **Symbolic rule layer** — each rule learns a pattern over predicates
-       (its antecedent) and a consequent type (obligation, permission, or
-       prohibition). Rules fire softly: the closer the input matches the rule's
-       antecedent, the more strongly the rule contributes to the final decision.
-
-    The outputs of both pathways are combined and fed into a shared decision
-    head that produces the three deontic signals: obligation, permission, and
-    prohibition. A conflict-resolution layer then picks the final action.
+    A rule fires between 0 and 1 depending on which facts are present. A
+    positive weight means the fact supports the rule; a negative weight means
+    the fact is an exception that holds the rule back. The firing level times
+    the rule's strength is added to the score of the rule's norm.
 
     Parameters:
-        n_predicates: How many input predicates the reasoner expects.
-        hidden_dim: Size of the neural encoder's hidden layers.
-        n_rules: How many symbolic rules the reasoner can learn.
-        fuzzy: Whether to use fuzzy logic semantics.
-        temperature: Sharpness of soft operators.
+        n_predicates: How many facts describe a case.
+        n_rules: How many rules to learn. Rules are dealt out in turn to
+            permission, obligation and prohibition, so use at least 3.
     """
 
-    def __init__(
-        self,
-        n_predicates: int = 10,
-        hidden_dim: int = 32,
-        n_rules: int = 5,
-        fuzzy: bool = True,
-        temperature: float = 2.0,
-    ):
+    def __init__(self, n_predicates: int = 10, n_rules: int = 6):
         super().__init__()
+        if n_rules < 1:
+            raise ValueError("n_rules must be at least 1")
         self.n_predicates = n_predicates
         self.n_rules = n_rules
-
-        self.ddl = DiffDDL(temperature=temperature, fuzzy=fuzzy)
-
-        # Neural branch
-        self.predicate_encoder = nn.Sequential(
-            nn.Linear(n_predicates, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.ReLU(),
-        )
-        self.decision_head = nn.Linear(hidden_dim, 3)
-
-        # Symbolic rule branch
-        # Each rule learns which predicates it cares about
         self.rule_antecedents = nn.Parameter(torch.randn(n_rules, n_predicates) * 0.1)
-        # Each rule learns what kind of norm it produces
-        self.rule_consequents = nn.Parameter(torch.randn(n_rules, 3))
-        # How strongly each rule matters overall
         self.rule_weights = nn.Parameter(torch.ones(n_rules))
+        # Fixed, not learned: a rule stays almost silent (5%) until one of its
+        # facts is present. A learned bias lets rules fire on nothing, which
+        # makes them unreadable.
+        self.register_buffer("rule_biases", torch.full((n_rules,), -3.0))
+        self.register_buffer("rule_norms", torch.arange(n_rules) % 3)
+        self.register_buffer("fact_mask", torch.ones(n_rules, n_predicates))
 
-        self.operator_weights = nn.Parameter(torch.tensor([1.0, 1.0, 1.0]))
+    @classmethod
+    def from_rules(
+        cls,
+        rules: Sequence[Tuple],
+        predicate_names: Sequence[str],
+        sharpness: float = 10.0,
+    ) -> "DifferentiableReasoner":
+        """Build a reasoner from hand-written rules, ready to use or to train.
 
-    def _compute_rule_activations(
-        self,
-        predicates: torch.Tensor,
-        external_activations: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Compute how strongly each rule fires for the given predicates.
+        Each rule is ``(conditions, operator)`` or ``(conditions, operator,
+        strength)``. A rule fires when all its conditions hold. Write an
+        exception as ``"not some_fact"``. By default prohibitions (3) outweigh
+        obligations (2), which outweigh permissions (1).
 
-        Returns a tensor of shape (batch_size, n_rules).
+        Example::
+
+            DifferentiableReasoner.from_rules(
+                [(["is_child", "not parental_consent"], DeonticOp.PROHIBITION)],
+                predicate_names=["is_child", "parental_consent"],
+            )
         """
-        if external_activations is not None:
-            batch_size = predicates.shape[0]
-            return external_activations.expand(batch_size, -1)
+        index = {name: i for i, name in enumerate(predicate_names)}
+        model = cls(n_predicates=len(predicate_names), n_rules=len(rules))
+        with torch.no_grad():
+            model.rule_antecedents.zero_()
+            for r, rule in enumerate(rules):
+                conditions, operator = rule[0], rule[1]
+                strength = rule[2] if len(rule) > 2 else DEFAULT_STRENGTHS[operator]
+                if strength <= 0:
+                    raise ValueError(f"Rule {r}: strength must be positive")
+                if not conditions:
+                    raise ValueError(f"Rule {r}: needs at least one condition")
+                required = 0
+                for condition in conditions:
+                    negated = condition.startswith("not ")
+                    name = condition[4:] if negated else condition
+                    if name not in index:
+                        raise ValueError(f"Rule {r}: unknown fact {name!r}")
+                    model.rule_antecedents[r, index[name]] = -sharpness if negated else sharpness
+                    required += not negated
+                model.rule_biases[r] = -sharpness * (required - 0.5)
+                model.rule_weights[r] = _inverse_softplus(strength)
+                model.rule_norms[r] = NORMS.index(operator)
+        return model
 
-        # Soft pattern matching: how well does the input match each rule?
-        rule_logits = torch.matmul(predicates, self.rule_antecedents.T)  # (batch, n_rules)
-        rule_match = torch.sigmoid(rule_logits)
-        rule_strength = torch.sigmoid(self.rule_weights)  # (n_rules,)
-        return rule_match * rule_strength  # (batch, n_rules)
+    def rule_activations(self, predicates: torch.Tensor) -> torch.Tensor:
+        """How strongly each rule fires, from 0 to 1. Shape (batch, n_rules)."""
+        weights = self.rule_antecedents * self.fact_mask
+        return torch.sigmoid(predicates @ weights.T + self.rule_biases)
 
-    def forward(
-        self,
-        predicates: torch.Tensor,
-        rule_activations: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run a forward pass through the reasoner.
+    def rule_contributions(self, predicates: torch.Tensor) -> torch.Tensor:
+        """What each rule adds to its norm's score. Shape (batch, n_rules)."""
+        return self.rule_activations(predicates) * F.softplus(self.rule_weights)
 
-        Parameters:
-            predicates: Input predicates of shape (batch_size, n_predicates)
-            rule_activations: Optional pre-computed rule activations
+    def forward(self, predicates: torch.Tensor) -> torch.Tensor:
+        """Scores in decision order: permission, obligation, prohibition."""
+        return self.rule_contributions(predicates) @ F.one_hot(self.rule_norms, 3).to(predicates.dtype)
 
-        Returns:
-            A tuple of (obligation, permission, prohibition, decision_logits,
-            raw_rule_activations).
-        """
-        batch_size = predicates.shape[0]
-
-        # Symbolic rule branch
-        raw_rule_acts = self._compute_rule_activations(predicates, rule_activations)
-        rule_types = torch.softmax(self.rule_consequents, dim=-1)  # (n_rules, 3)
-
-        # Aggregate rule contributions by operator type
-        o_from_rules = (raw_rule_acts * rule_types[:, 0]).sum(dim=-1)  # (batch,)
-        p_from_rules = (raw_rule_acts * rule_types[:, 1]).sum(dim=-1)
-        f_from_rules = (raw_rule_acts * rule_types[:, 2]).sum(dim=-1)
-
-        # Neural branch
-        encoded = self.predicate_encoder(predicates)
-        neural_logits = self.decision_head(encoded)  # (batch, 3)
-
-        # Combine both pathways
-        combined_logits = neural_logits + torch.stack([o_from_rules, p_from_rules, f_from_rules], dim=-1)
-
-        w_o, w_p, w_f = self.operator_weights
-        obligation = torch.sigmoid(combined_logits[:, 0] * w_o)
-        permission = torch.sigmoid(combined_logits[:, 1] * w_p)
-        prohibition = torch.sigmoid(combined_logits[:, 2] * w_f)
-
-        return obligation, permission, prohibition, combined_logits, raw_rule_acts
-
-    def reason(
-        self,
-        predicates: torch.Tensor,
-        return_probs: bool = True,
-    ) -> DDLResult:
-        """Run the full reasoning pipeline and return a structured result.
-
-        Parameters:
-            predicates: Input tensor of shape (batch_size, n_predicates)
-                or a single vector of shape (n_predicates,).
-            return_probs: Whether to apply an extra sigmoid to the outputs.
-
-        Returns:
-            A DDLResult containing the decision, operator strengths, conflict
-            score, and human-readable action labels.
-        """
+    def reason(self, predicates: torch.Tensor) -> DDLResult:
+        """Decide one case, shape (n_predicates,), or a batch of them."""
         if predicates.dim() == 1:
             predicates = predicates.unsqueeze(0)
-
-        obligation, permission, prohibition, decision_logits, _ = self.forward(predicates)
-
-        if return_probs:
-            obligation = torch.sigmoid(obligation)
-            permission = torch.sigmoid(permission)
-            prohibition = torch.sigmoid(prohibition)
-
-        conflict = self.ddl.conflict_score(obligation, permission, prohibition)
-
-        decision = self.ddl.resolve_conflict(
-            obligation, permission, prohibition,
-            priority_weights=torch.tensor([2.0, 1.0, 3.0])
-        )
-
-        decided_actions = []
-        for d in decision.tolist():
-            if d == 0:
-                decided_actions.append("ALLOW")
-            elif d == 1:
-                decided_actions.append("ALLOW_WITH_OBLIGATIONS")
-            else:
-                decided_actions.append("BLOCK")
-
+        scores = self.forward(predicates)
+        shares = torch.softmax(scores, dim=-1)
+        top2 = shares.topk(2, dim=-1).values
+        decision = scores.argmax(dim=-1)
         return DDLResult(
             decision=decision,
-            obligation_strength=obligation,
-            permission_strength=permission,
-            prohibition_strength=prohibition,
-            conflict_score=conflict,
-            decided_action=decided_actions,
-            decision_logits=decision_logits,
+            permission_strength=shares[:, 0],
+            obligation_strength=shares[:, 1],
+            prohibition_strength=shares[:, 2],
+            conflict_score=top2[:, 1] / top2[:, 0],
+            decided_action=[ACTIONS[d] for d in decision.tolist()],
+            decision_logits=scores,
         )
+
+    def simplify(self, max_facts: int) -> None:
+        """Keep only the ``max_facts`` heaviest facts in each rule.
+
+        Dropped facts stay dropped if you train further, so the usual pattern
+        is to simplify and then train again to recover accuracy.
+        """
+        k = min(max_facts, self.n_predicates)
+        keep = (self.rule_antecedents * self.fact_mask).abs().topk(k, dim=-1).indices
+        kept = torch.zeros_like(self.fact_mask).scatter_(1, keep, 1.0)
+        self.fact_mask.mul_(kept)
 
     def explain(
         self,
         result: DDLResult,
         predicates: Optional[torch.Tensor] = None,
-        predicate_names: Optional[List[str]] = None,
+        predicate_names: Optional[Sequence[str]] = None,
         top_k: int = 3,
-        rule_activation_threshold: float = 0.2,
+        min_contribution: float = 0.05,
     ) -> Dict[str, Any]:
-        """Explain a reasoning result in plain language.
-
-        This is one of the most important features for legal-tech and
-        compliance use cases. It turns the model's internal state into a
-        human-readable report that answers:
-
-        - What was the final decision?
-        - Why was that decision reached?
-        - Which rules were active?
-        - Were there conflicting signals?
+        """Explain one decision using the numbers that produced it.
 
         Parameters:
-            result: The DDLResult to explain.
-            predicates: The original input predicates (needed to inspect rules).
-            predicate_names: Optional names for each predicate dimension.
-            top_k: How many top predicates to show per active rule.
-            rule_activation_threshold: Minimum rule activation to include.
+            result: A DDLResult for a single case.
+            predicates: The facts of that case (needed to list the rules).
+            predicate_names: Optional names for the facts.
+            top_k: How many facts to show per rule.
+            min_contribution: Hide rules that added less than this.
 
         Returns:
-            A dictionary with keys: ``summary``, ``decision_rationale``,
-            ``active_rules``, and ``conflict_assessment``.
+            ``summary``, ``decision_rationale``, ``active_rules`` (largest
+            contribution first) and ``conflict_assessment``.
         """
-        if predicates is not None and predicates.dim() == 1:
-            predicates = predicates.unsqueeze(0)
-
-        op_names = ["OBLIGATION", "PERMISSION", "PROHIBITION"]
-        action_names = {0: "ALLOW", 1: "ALLOW_WITH_OBLIGATIONS", 2: "BLOCK"}
-
-        # Decision summary
-        d_val = result.decision.item() if result.decision.numel() == 1 else result.decision[0].item()
-        summary = (
-            f"Decision: {action_names.get(int(d_val), 'UNKNOWN')} | "
-            f"O={result.obligation_strength.item():.2f} "
-            f"P={result.permission_strength.item():.2f} "
-            f"F={result.prohibition_strength.item():.2f}"
+        if result.decision.numel() != 1:
+            raise ValueError("explain() takes one case at a time")
+        winner = int(result.decision.item())
+        shares = [result.permission_strength, result.obligation_strength, result.prohibition_strength]
+        summary = f"Decision: {ACTIONS[winner]} | " + " ".join(
+            f"{NORMS[i].value}={shares[i].item():.2f}" for i in (1, 0, 2)
         )
 
-        # Rationale based on dominant operator
-        if int(d_val) == 0:
-            rationale = "Permission signal dominates; no strong prohibitions or obligations."
-        elif int(d_val) == 1:
-            rationale = "Obligation signal dominates; action permitted but with conditions."
-        else:
-            rationale = "Prohibition signal dominates; action is blocked."
-
-        # Active rules
-        active_rules: List[Dict[str, Any]] = []
+        active: List[Dict[str, Any]] = []
+        rationale = f"The {NORMS[winner].name.lower()} rules had the highest total."
         if predicates is not None:
+            facts = predicates.reshape(1, -1)
             with torch.no_grad():
-                _, _, _, _, raw_acts = self.forward(predicates)
-                acts = raw_acts[0]  # first sample
-                rule_types = torch.softmax(self.rule_consequents, dim=-1)
-
-            for r in range(self.n_rules):
-                act = acts[r].item()
-                if act < rule_activation_threshold:
+                activations = self.rule_activations(facts)[0]
+                contributions = self.rule_contributions(facts)[0]
+                pushes = self.rule_antecedents * self.fact_mask * facts
+            for r in contributions.argsort(descending=True).tolist():
+                if contributions[r].item() < min_contribution:
                     continue
-                type_idx = int(torch.argmax(rule_types[r]).item())
-
-                # Top contributing predicates for this rule
-                antecedent = self.rule_antecedents[r].detach()
-                contrib = torch.abs(antecedent)
-                top_vals, top_idx = torch.topk(contrib, k=min(top_k, self.n_predicates))
-
-                pred_desc = []
-                for val, idx_p in zip(top_vals.tolist(), top_idx.tolist()):
-                    name = predicate_names[idx_p] if predicate_names else f"pred_{idx_p}"
-                    sign = "+" if antecedent[idx_p].item() > 0 else "-"
-                    pred_desc.append(f"{name}({sign})")
-
-                active_rules.append({
+                order = pushes[r].abs().argsort(descending=True)[:top_k].tolist()
+                active.append({
                     "rule_id": r,
-                    "activation": round(act, 3),
-                    "consequent": op_names[type_idx],
-                    "top_predicates": pred_desc,
+                    "consequent": NORMS[int(self.rule_norms[r])].name,
+                    "activation": round(activations[r].item(), 3),
+                    "contribution": round(contributions[r].item(), 3),
+                    "top_predicates": [
+                        f"{predicate_names[i] if predicate_names else f'pred_{i}'}"
+                        f"({'+' if pushes[r, i] > 0 else '-'})"
+                        for i in order if pushes[r, i] != 0
+                    ],
                 })
+            lead = next((a for a in active if a["consequent"] == NORMS[winner].name), None)
+            if lead:
+                rationale += f" Rule {lead['rule_id']} added the most ({lead['contribution']:.2f})."
 
-        # Conflict assessment
-        cs = result.conflict_score.item() if result.conflict_score.numel() == 1 else result.conflict_score[0].item()
-        if cs > 1.5:
-            conflict_assessment = f"High conflict detected ({cs:.2f}). Operators are strongly contradictory."
-        elif cs > 0.5:
-            conflict_assessment = f"Moderate conflict ({cs:.2f}). Some tension between operators."
+        conflict = result.conflict_score.item()
+        if conflict > 0.75:
+            assessment = f"High conflict ({conflict:.2f}). This was nearly a tie."
+        elif conflict > 0.4:
+            assessment = f"Moderate conflict ({conflict:.2f}). Another norm had real support."
         else:
-            conflict_assessment = f"Low conflict ({cs:.2f}). Operators are largely aligned."
+            assessment = f"Low conflict ({conflict:.2f}). One norm clearly won."
 
         return {
             "summary": summary,
             "decision_rationale": rationale,
-            "active_rules": active_rules,
-            "conflict_assessment": conflict_assessment,
+            "active_rules": active,
+            "conflict_assessment": assessment,
         }
 
+    def export_rules(self, predicate_names: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
+        """The complete model as plain data: enough to recompute any decision."""
+        weights = (self.rule_antecedents * self.fact_mask).detach()
+        strengths = F.softplus(self.rule_weights).detach()
+        return [
+            {
+                "norm": NORMS[int(self.rule_norms[r])].name,
+                "strength": strengths[r].item(),
+                "bias": self.rule_biases[r].item(),
+                "facts": {
+                    (predicate_names[i] if predicate_names else f"pred_{i}"): weights[r, i].item()
+                    for i in weights[r].abs().argsort(descending=True).tolist()
+                    if weights[r, i] != 0
+                },
+            }
+            for r in range(self.n_rules)
+        ]
+
     def save_rules(self, path: str) -> None:
-        """Save the learned symbolic rules to disk.
-
-        This is useful when you have trained a compliance model and want to
-        checkpoint its rules for reuse, versioning, or deployment.
-
-        Parameters:
-            path: File path (e.g. ``rules.pt``)
-        """
+        """Save the rules to disk (e.g. ``rules.pt``)."""
         torch.save(
             {
-                "rule_antecedents": self.rule_antecedents.detach(),
-                "rule_consequents": self.rule_consequents.detach(),
-                "rule_weights": self.rule_weights.detach(),
+                "format": 2,
                 "n_predicates": self.n_predicates,
                 "n_rules": self.n_rules,
+                "state": self.state_dict(),
             },
             path,
         )
 
     def load_rules(self, path: str) -> None:
-        """Load previously saved symbolic rules from disk.
-
-        Parameters:
-            path: File path previously written by ``save_rules()``.
-        """
-        checkpoint = torch.load(path, weights_only=False)
-        if checkpoint.get("n_predicates") != self.n_predicates:
-            raise ValueError(
-                f"Checkpoint predicates {checkpoint['n_predicates']} != "
-                f"model predicates {self.n_predicates}"
-            )
-        if checkpoint.get("n_rules") != self.n_rules:
-            raise ValueError(
-                f"Checkpoint rules {checkpoint['n_rules']} != "
-                f"model rules {self.n_rules}"
-            )
-        self.rule_antecedents.data = checkpoint["rule_antecedents"]
-        self.rule_consequents.data = checkpoint["rule_consequents"]
-        self.rule_weights.data = checkpoint["rule_weights"]
+        """Load rules written by :meth:`save_rules`."""
+        checkpoint = torch.load(path, weights_only=True)
+        if checkpoint.get("format") != 2:
+            raise ValueError("This file was saved by DiffDDL 0.1 and cannot be loaded; please retrain.")
+        for name in ("n_predicates", "n_rules"):
+            if checkpoint[name] != getattr(self, name):
+                raise ValueError(f"Checkpoint {name} {checkpoint[name]} != model {name} {getattr(self, name)}")
+        self.load_state_dict(checkpoint["state"])
 
 
 class TrainableDDLReasoner(nn.Module):
-    """A convenience wrapper around DifferentiableReasoner for training.
-
-    It bundles the reasoner with a standard loss function and delegates
-    explainability and serialization to the underlying reasoner.
-    """
+    """A DifferentiableReasoner with a loss and a training loop."""
 
     def __init__(
         self,
         n_predicates: int = 10,
-        hidden_dim: int = 32,
-        n_rules: int = 5,
+        n_rules: int = 6,
+        reasoner: Optional[DifferentiableReasoner] = None,
     ):
         super().__init__()
-        self.reasoner = DifferentiableReasoner(
-            n_predicates=n_predicates,
-            hidden_dim=hidden_dim,
-            n_rules=n_rules,
-        )
+        self.reasoner = reasoner or DifferentiableReasoner(n_predicates, n_rules)
 
     def forward(self, predicates: torch.Tensor) -> DDLResult:
         return self.reasoner.reason(predicates)
@@ -390,51 +314,49 @@ class TrainableDDLReasoner(nn.Module):
         self,
         predicates: torch.Tensor,
         target_decisions: torch.Tensor,
-        penalty_conflicts: bool = True,
-        conflict_weight: float = 0.1,
+        sparsity: float = 0.0,
     ) -> torch.Tensor:
-        """Compute a training loss.
+        """Cross-entropy on the decision, plus an optional cost per unit of
+        fact weight that pushes rules towards using fewer facts.
 
-        The loss combines cross-entropy on the target decision with an optional
-        penalty for internal conflict. The conflict penalty encourages the model
-        to learn rules that are internally consistent rather than contradictory.
-
-        Parameters:
-            predicates: Input predicates.
-            target_decisions: Ground-truth decisions (0=ALLOW, 1=OBLIGATIONS, 2=BLOCK).
-            penalty_conflicts: Whether to add a conflict penalty.
-            conflict_weight: How strongly to weight the conflict term.
+        Targets: 0=ALLOW, 1=ALLOW_WITH_OBLIGATIONS, 2=BLOCK.
         """
-        result = self.forward(predicates)
+        r = self.reasoner
+        loss = F.cross_entropy(r(predicates), target_decisions.long())
+        if sparsity:
+            loss = loss + sparsity * (r.rule_antecedents * r.fact_mask).abs().sum()
+        return loss
 
-        decision_loss = nn.functional.cross_entropy(
-            result.decision_logits,
-            target_decisions.long(),
-        )
-
-        total_loss = decision_loss
-
-        if penalty_conflicts:
-            total_loss = total_loss + conflict_weight * result.conflict_score.mean()
-
-        return total_loss
-
-    def explain(
+    def fit(
         self,
-        result: DDLResult,
-        predicates: Optional[torch.Tensor] = None,
-        predicate_names: Optional[List[str]] = None,
-        top_k: int = 3,
-        rule_activation_threshold: float = 0.2,
-    ) -> Dict[str, Any]:
+        predicates: torch.Tensor,
+        target_decisions: torch.Tensor,
+        epochs: int = 400,
+        lr: float = 0.03,
+        sparsity: float = 0.0,
+        max_facts: Optional[int] = None,
+    ) -> "TrainableDDLReasoner":
+        """Train on all cases at once. With ``max_facts``, then trim each rule
+        in steps to that many facts, retraining for ``epochs // 3`` each time.
+        """
+        def run(steps: int) -> None:
+            optimizer = torch.optim.Adam(self.parameters(), lr=lr)
+            for _ in range(steps):
+                optimizer.zero_grad()
+                self.loss(predicates, target_decisions, sparsity).backward()
+                optimizer.step()
+
+        run(epochs)
+        if max_facts is not None:
+            sizes = {n for n in (20, 12, 8) if max_facts < n < self.reasoner.n_predicates}
+            for size in sorted(sizes, reverse=True) + [max_facts]:
+                self.reasoner.simplify(size)
+                run(epochs // 3)
+        return self
+
+    def explain(self, *args, **kwargs) -> Dict[str, Any]:
         """See :meth:`DifferentiableReasoner.explain`."""
-        return self.reasoner.explain(
-            result=result,
-            predicates=predicates,
-            predicate_names=predicate_names,
-            top_k=top_k,
-            rule_activation_threshold=rule_activation_threshold,
-        )
+        return self.reasoner.explain(*args, **kwargs)
 
     def save_rules(self, path: str) -> None:
         """See :meth:`DifferentiableReasoner.save_rules`."""
